@@ -351,22 +351,6 @@ module Bundler
         @fetchers&.each(&:release_resolution_memory!)
       end
 
-      # Returns [url, cache_path] for the gem archive when it can be fetched
-      # by the optional Rust downloader. Best-effort only: callers fall back
-      # to the normal download path when a prefetch fails.
-      def prefetch_download(spec)
-        return unless @allow_remote
-        return unless remote = spec.remote
-
-        uri = Bundler.settings.mirror_for(remote.uri)
-        return unless uri.scheme == "https" || uri.scheme == "http"
-        return if uri.userinfo
-
-        cache_path = download_cache_path(spec) || default_cache_path_for(rubygems_dir)
-        gem_path = package_path(cache_path, spec)
-        [(uri + "gems/#{spec.file_name}").to_s, gem_path]
-      end
-
       protected
 
       def remote_names
