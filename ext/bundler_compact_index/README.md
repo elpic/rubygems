@@ -24,7 +24,10 @@ gem extension. Set `RUBYGEMS_NO_COMPACT_INDEX_NATIVE=1` to force the Ruby path.
 
 ## Measured on Ruby 4.0.10, macOS arm64, rubygems.org cache
 
-All benchmarks use the release build (`opt-level = 3`, LTO, one codegen unit).
+All benchmarks use the production release build (`opt-level = 3`, LTO, one
+codegen unit, `panic = "abort"`, debuginfo stripped). The extension is built
+before timing; gem extension compilation is excluded from both sides with
+`BUNDLE_NO_BUILD_EXTENSION=true`.
 
 Fixtures: `versions` 25.5 MB / 200,536 gems, 332 `info/*` files / 23,071 rows.
 
@@ -54,24 +57,37 @@ GVL while downloading. Bundler uses it as a best-effort prefetch before
 download path retries them; installed/default gems, local mode, and source
 URIs with credentials are skipped.
 
-Cold `bundle install` on 88 gems / 22.6 MB (`--no-build-extension`,
-`--jobs 8`), 3 paired rounds:
+Cold `bundle install` on 88 gems / 22.6 MB (`--jobs 8`, fresh gem path, shared
+compact-index cache, 5 interleaved rounds, build excluded):
 
-| Round | Baseline wall | Rust prefetch wall |
-| --- | --- | --- |
-| 1 | 9.61 s | 8.34 s |
-| 2 | 10.55 s | 7.83 s |
-| 3 | 13.26 s | 8.86 s |
+| Mode | Wall median (runs) | User median | Sys median |
+| --- | --- | --- | --- |
+| Ruby baseline | 9.83 s (7.84-14.83) | 1.94 s | 2.20 s |
+| Rust parser + prefetch | 11.25 s (8.78-17.40) | 1.55 s | 2.75 s |
+
+Parser-only cold install (3 rounds, no prefetch): user 1.66-1.74 s vs
+1.94-1.95 s baseline; sys unchanged (~2.14 vs 2.20 s). Cold wall time is
+network-bound and noisy; prefetching all gems before install also removes the
+overlap between downloading and installing that `ParallelInstaller` normally
+provides, and it raised sys CPU. The parser extension is the clear cold-install
+win; the batch prefetch downloader is not a reliable wall-time win.
+
+`bundle update --jobs 8` on the installed bundle (5 interleaved rounds; no gem
+downloads happened, so this measures resolution + compact-index parsing):
+
+| Mode | Wall median (runs) | User median | Sys median |
+| --- | --- | --- | --- |
+| Ruby baseline | 2.08 s (1.96-2.27) | 1.21 s | 0.19 s |
+| Rust parser | 1.82 s (1.77-2.01) | 0.98 s | 0.18 s |
 
 Bundler already downloads gem files in parallel: on the same fixture
-`--jobs 1` takes ~25-27 s while `--jobs 8` takes ~8-13 s. Network variance is
-large (22.6 MB over 88 requests ranged from ~2.6 s to ~16 s), so the wall-time
-comparison above is noisy. A direct downloader comparison (Rust `ureq` vs Ruby
-`Net::HTTP` worker threads, 3 interleaved rounds, fresh dirs) had median 4.48 s
-(Rust, c=16) vs 3.66 s (Ruby, c=16): ureq 2 is HTTP/1.1, and the existing Ruby
-parallel downloader already saturates the link. rubygems.org supports HTTP/2,
-so a hyper/reqwest HTTP/2 transport or curl-multi backend is the next thing to
-try if download wall time matters more than the parser CPU win.
+`--jobs 1` takes ~25-27 s while `--jobs 8` takes ~8-13 s. A direct downloader
+comparison (Rust `ureq` vs Ruby `Net::HTTP` worker threads, 3 interleaved
+rounds, fresh dirs) had median 4.48 s (Rust, c=16) vs 3.66 s (Ruby, c=16):
+ureq 2 is HTTP/1.1, and the existing Ruby parallel downloader already
+saturates the link. rubygems.org supports HTTP/2, so a hyper/reqwest HTTP/2
+transport or curl-multi backend is the next thing to try if download wall time
+matters more than the parser CPU win.
 
 ## Packaging notes
 
