@@ -48,6 +48,19 @@ namespace :version do
   end
 end
 
+namespace :rust do
+  desc "Build the optional Rust compact index extension"
+  task :build do
+    require "rbconfig"
+    ext_dir = File.expand_path("ext/bundler_compact_index", __dir__)
+    sh "cargo", "build", "--release", chdir: ext_dir
+    soext = RbConfig::CONFIG["SOEXT"]
+    dlext = RbConfig::CONFIG["DLEXT"]
+    release = File.join(ext_dir, "target", "release")
+    cp File.join(release, "libbundler_compact_index.#{soext}"), File.join(release, "bundler_compact_index.#{dlext}")
+  end
+end
+
 desc "Update specific development dependencies"
 task :update_dev_dep do |_, args|
   Spec::Rubygems.dev_bundle "update", *args

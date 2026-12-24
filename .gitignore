@@ -16,3 +16,4 @@ tmp
 .rspec_status
 /spec/support/artifice/used_cassettes.txt
 /.venv
+/ext/bundler_compact_index/target

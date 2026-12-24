@@ -14,6 +14,11 @@ exe/bundle
 exe/bundler
 exe/gem
 exe/update_rubygems
+ext/bundler_compact_index/Cargo.lock
+ext/bundler_compact_index/Cargo.toml
+ext/bundler_compact_index/README.md
+ext/bundler_compact_index/build.rs
+ext/bundler_compact_index/src/lib.rs
 hide_lib_for_update/note.txt
 lib/bundler.rb
 lib/bundler/.document
@@ -352,6 +357,7 @@ lib/rubygems/compact_index_client.rb
 lib/rubygems/compact_index_client/cache.rb
 lib/rubygems/compact_index_client/cache_file.rb
 lib/rubygems/compact_index_client/http_fetcher.rb
+lib/rubygems/compact_index_client/native.rb
 lib/rubygems/compact_index_client/parser.rb
 lib/rubygems/compact_index_client/updater.rb
 lib/rubygems/config_file.rb

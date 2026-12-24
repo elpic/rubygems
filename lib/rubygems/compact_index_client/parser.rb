@@ -1,9 +1,12 @@
 # frozen_string_literal: true
 
 require "rubygems/resolver/api_set/gem_parser"
+require_relative "native"
 
 class Gem::CompactIndexClient
   class Parser
+    NATIVE = !!defined?(BundlerCompactIndex)
+
     # `compact_index` - an object responding to #names, #versions, #info(name, checksum),
     #                   returning the file contents as a string
     def initialize(compact_index)
@@ -12,6 +15,8 @@ class Gem::CompactIndexClient
       @versions_by_name = nil
       @available = nil
       @gem_parser = nil
+      @native_versions = nil
+      @native_versions_loaded = false
     end
 
     def names
@@ -19,7 +24,16 @@ class Gem::CompactIndexClient
     end
 
     def versions
-      @versions_by_name ||= Hash.new {|hash, key| hash[key] = [] }
+      if NATIVE
+        data = @compact_index.versions
+        @native_versions_loaded = true
+        @native_versions = data && !data.empty? ? BundlerCompactIndex::VersionsIndex.parse(data) : nil
+        @versions_by_name = @native_versions ? @native_versions.versions : {}
+        @versions_by_name.default_proc = proc {|hash, key| hash[key] = [] }
+        return @versions_by_name
+      end
+
+      @versions_by_name = Hash.new {|hash, key| hash[key] = [] }
       @info_checksums = {}
 
       lines(@compact_index.versions).each do |line|
@@ -41,19 +55,41 @@ class Gem::CompactIndexClient
     end
 
     def info(name)
-      parse_info(@compact_index.info(name, info_checksums[name]), name)
+      checksum = if NATIVE
+        native_versions_index&.checksum(name)
+      else
+        info_checksums[name]
+      end
+      parse_info(@compact_index.info(name, checksum), name)
     end
 
     def parse_info(data, name)
+      if NATIVE
+        return [] if data.nil? || data.empty?
+        return BundlerCompactIndex.parse_info(data, name)
+      end
+
       lines(data).map {|line| gem_parser.parse(line).unshift(name) }
     end
 
     def available?
       return @available unless @available.nil?
-      @available = !info_checksums.empty?
+      @available = if NATIVE
+        !!(native_versions_index&.has_checksums?)
+      else
+        !info_checksums.empty?
+      end
     end
 
     private
+
+    def native_versions_index
+      return @native_versions if @native_versions_loaded
+      @native_versions_loaded = true
+      data = @compact_index.versions
+      @native_versions = BundlerCompactIndex::VersionsIndex.parse(data) if data && !data.empty?
+      @native_versions
+    end
 
     def info_checksums
       @info_checksums ||= lines(@compact_index.versions).each_with_object({}) do |line, checksums|
