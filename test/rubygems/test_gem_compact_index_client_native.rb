@@ -25,6 +25,15 @@ class TestGemCompactIndexClientNative < Gem::TestCase
     assert_equal slow, fast
   end
 
+  def test_download_many_empty_and_invalid_requests
+    assert_equal [], BundlerCompactIndex.download_many([], 4)
+
+    results = BundlerCompactIndex.download_many([["not a url", ""]], 2)
+    assert_equal 1, results.size
+    refute results.first[2]
+    assert_kind_of String, results.first[3]
+  end
+
   def test_versions_index_checksums_and_versions
     data = "created_at: 2026-06-10T00:00:00Z\n---\na 1.0.0,1.1.0 aaa111\nb 1.0.0-java bbb222\nb -1.0.0-java bbb333\n"
     index = BundlerCompactIndex::VersionsIndex.parse(data)

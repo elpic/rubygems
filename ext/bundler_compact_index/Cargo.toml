@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rb-sys = "0.9"
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [profile.release]
 opt-level = 3

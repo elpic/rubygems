@@ -82,6 +82,8 @@ module Bundler
     end
 
     def call
+      prefetch_downloads
+
       if @rake
         do_download(@rake, 0)
         do_install(@rake, 0)
@@ -102,6 +104,33 @@ module Bundler
     end
 
     private
+
+    # Best-effort batch download before worker threads start. Downloads that
+    # fail or are skipped are handled by the regular download path.
+    def prefetch_downloads
+      return if @local
+      return unless defined?(BundlerCompactIndex) && BundlerCompactIndex.respond_to?(:download_many)
+      return unless Bundler.settings[:rust_downloader]
+
+      requests = []
+      @specs.each do |spec_install|
+        next if spec_install.installed?
+        spec = spec_install.spec
+        next unless spec.source.is_a?(Source::Rubygems)
+        next if !@force && spec.source.send(:installed?, spec)
+        next if spec.default_gem?
+
+        url, path = spec.source.prefetch_download(spec)
+        next unless url
+        next if File.exist?(path)
+        requests << [url, path]
+      end
+      return if requests.empty?
+
+      concurrency = [@size, requests.size].min
+      Bundler.ui.debug("Prefetching #{requests.size} gems with #{concurrency} threads")
+      BundlerCompactIndex.download_many(requests, concurrency)
+    end
 
     def failed_specs
       @specs.select(&:failed?)

@@ -49,6 +49,7 @@ module Bundler
       jobs
       redirect
       retry
+      rust_downloader
       ssl_verify_mode
       timeout
     ].freeze

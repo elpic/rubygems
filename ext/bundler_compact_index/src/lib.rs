@@ -12,7 +12,11 @@ use rb_sys::*;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_long, c_void};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Ruby string helpers
@@ -443,6 +447,191 @@ unsafe extern "C" fn versions_materialize(self_value: VALUE) -> VALUE {
     hash
 }
 
+
+// ---------------------------------------------------------------------------
+// Parallel gem downloader
+// ---------------------------------------------------------------------------
+
+struct DownloadRequest {
+    url: String,
+    path: String,
+}
+
+struct DownloadOutcome {
+    ok: bool,
+    error: Option<String>,
+}
+
+struct DownloadJob {
+    requests: Vec<DownloadRequest>,
+    concurrency: usize,
+    results: Vec<DownloadOutcome>,
+}
+
+fn download_one(agent: &ureq::Agent, request: &DownloadRequest, index: usize) -> DownloadOutcome {
+    if request.url.is_empty() || request.path.is_empty() {
+        return DownloadOutcome {
+            ok: false,
+            error: Some("invalid download request".to_string()),
+        };
+    }
+
+    let path = Path::new(&request.path);
+    if path.is_file() {
+        return DownloadOutcome { ok: true, error: None };
+    }
+
+    if let Some(parent) = path.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            return DownloadOutcome {
+                ok: false,
+                error: Some(format!("create cache dir: {error}")),
+            };
+        }
+    }
+
+    let tmp_path = format!("{}.part-{}-{index}", request.path, std::process::id());
+    let result = (|| -> Result<(), String> {
+        let response = agent
+            .get(&request.url)
+            .call()
+            .map_err(|error| error.to_string())?;
+        if response.status() != 200 {
+            return Err(format!("HTTP {}", response.status()));
+        }
+        let mut reader = response.into_reader();
+        let mut file = fs::File::create(&tmp_path).map_err(|error| format!("create temp file: {error}"))?;
+        std::io::copy(&mut reader, &mut file).map_err(|error| format!("write gem: {error}"))?;
+        drop(file);
+        fs::rename(&tmp_path, &request.path).map_err(|error| format!("rename gem: {error}"))?;
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => DownloadOutcome { ok: true, error: None },
+        Err(error) => {
+            let _ = fs::remove_file(&tmp_path);
+            DownloadOutcome {
+                ok: false,
+                error: Some(error),
+            }
+        }
+    }
+}
+
+fn run_downloads(requests: &[DownloadRequest], concurrency: usize) -> Vec<DownloadOutcome> {
+    let count = requests.len();
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let agent = Arc::new(
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(60))
+            .timeout_write(Duration::from_secs(30))
+            .user_agent("bundler-rust-downloader/0.1")
+            .build(),
+    );
+    let next = Arc::new(AtomicUsize::new(0));
+    let results: Arc<Mutex<Vec<Option<DownloadOutcome>>>> =
+        Arc::new(Mutex::new((0..count).map(|_| None).collect()));
+    let workers = concurrency.max(1).min(count);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let agent = Arc::clone(&agent);
+            let next = Arc::clone(&next);
+            let results = Arc::clone(&results);
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= count {
+                    break;
+                }
+                let outcome = download_one(&agent, &requests[index], index);
+                if let Ok(mut guard) = results.lock() {
+                    guard[index] = Some(outcome);
+                }
+            });
+        }
+    });
+
+    let mut guard = results.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .drain(..)
+        .map(|outcome| {
+            outcome.unwrap_or_else(|| DownloadOutcome {
+                ok: false,
+                error: Some("download did not run".to_string()),
+            })
+        })
+        .collect()
+}
+
+unsafe extern "C" fn download_many_without_gvl(data: *mut c_void) -> *mut c_void {
+    let job = &mut *(data as *mut DownloadJob);
+    job.results = run_downloads(&job.requests, job.concurrency);
+    data
+}
+
+unsafe extern "C" fn native_download_many(
+    _module: VALUE,
+    requests_value: VALUE,
+    concurrency_value: VALUE,
+) -> VALUE {
+    let requests_value = rb_check_array_type(requests_value);
+    if requests_value == Qnil as VALUE {
+        return rb_ary_new();
+    }
+    let count = rb_sys::RARRAY_LEN(requests_value) as usize;
+    let concurrency = rb_num2long(concurrency_value).max(1) as usize;
+    let mut requests = Vec::with_capacity(count);
+    for index in 0..count {
+        let pair = rb_ary_entry(requests_value, index as c_long);
+        let url_value = rb_check_string_type(rb_ary_entry(pair, 0));
+        let path_value = rb_check_string_type(rb_ary_entry(pair, 1));
+        let url = if url_value == Qnil as VALUE {
+            Vec::new()
+        } else {
+            ruby_bytes(url_value).to_vec()
+        };
+        let path = if path_value == Qnil as VALUE {
+            Vec::new()
+        } else {
+            ruby_bytes(path_value).to_vec()
+        };
+        requests.push(DownloadRequest {
+            url: String::from_utf8_lossy(&url).into_owned(),
+            path: String::from_utf8_lossy(&path).into_owned(),
+        });
+    }
+
+    let mut job = Box::new(DownloadJob {
+        requests,
+        concurrency,
+        results: Vec::new(),
+    });
+    let data = (&mut *job) as *mut DownloadJob as *mut c_void;
+    rb_thread_call_without_gvl(Some(download_many_without_gvl), data, None, ptr::null_mut());
+
+    let results = rb_ary_new_capa(job.requests.len() as c_long);
+    for (request, outcome) in job.requests.iter().zip(job.results.iter()) {
+        let row = rb_ary_new_capa(4);
+        rb_ary_push(row, ruby_str(request.url.as_bytes()));
+        rb_ary_push(row, ruby_str(request.path.as_bytes()));
+        rb_ary_push(row, if outcome.ok { Qtrue as VALUE } else { Qfalse as VALUE });
+        rb_ary_push(
+            row,
+            match &outcome.error {
+                Some(error) => ruby_str(error.as_bytes()),
+                None => Qnil as VALUE,
+            },
+        );
+        rb_ary_push(results, row);
+    }
+    results
+}
+
 // ---------------------------------------------------------------------------
 // Extension entry point
 // ---------------------------------------------------------------------------
@@ -458,6 +647,16 @@ pub extern "C" fn Init_bundler_compact_index() {
                 unsafe extern "C" fn(VALUE, VALUE, VALUE) -> VALUE,
                 unsafe extern "C" fn() -> VALUE,
             >(native_parse_info)),
+            2,
+        );
+
+        rb_define_module_function(
+            module,
+            c"download_many".as_ptr(),
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VALUE, VALUE, VALUE) -> VALUE,
+                unsafe extern "C" fn() -> VALUE,
+            >(native_download_many)),
             2,
         );
 
