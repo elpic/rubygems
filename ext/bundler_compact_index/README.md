@@ -10,84 +10,83 @@ pure Ruby implementation as a fallback.
 - Parsing compact index `info/<gem>` files into the rows consumed by
   `Bundler::Fetcher#specs` (`BundlerCompactIndex.parse_info`).
 - Scanning the `versions` file for the per-gem info checksums that
-  `Gem::CompactIndexClient` needs on the resolution path. Checksums stay in
-  Rust; Bundler no longer materializes a Ruby hash with one entry per gem.
+  `Gem::CompactIndexClient` needs on the resolution path. Checksums live in a
+  flat open-addressed table of offsets into the source string, so Bundler no
+  longer materializes a Ruby hash with one String pair per gem.
 - Materializing `versions_by_name` on demand, in file order.
+
+Implementation details:
+
+- `memchr` for the 25 MB versions scan; the source string is referenced with
+  GC mark/compact support instead of copied.
+- Dependency names, requirement constraints, versions, platforms and known
+  metadata keys are interned as frozen Ruby strings (same idea as Ruby's `-str`
+  for dependency names), capped at 65,536 pinned strings so a long-lived process
+  cannot grow the pinned set without bound.
+- Splitting uses allocation-free slice helpers that mirror Ruby's `split`
+  semantics for the compact index formats.
 
 ## Build
 
     bin/rake rust:build
 
-The loader looks for the compiled extension in `ext/bundler_compact_index/target/release/`
-during development, or `require "bundler_compact_index"` when installed as a
-gem extension. Set `RUBYGEMS_NO_COMPACT_INDEX_NATIVE=1` to force the Ruby path.
+The loader looks for the compiled extension in
+`ext/bundler_compact_index/target/release/` during development, or
+`require "bundler_compact_index"` when installed as a gem extension. Set
+`RUBYGEMS_NO_COMPACT_INDEX_NATIVE=1` to force the Ruby path.
 
-## Measured on Ruby 4.0.10, macOS arm64, rubygems.org cache
+## Benchmarks
 
 All benchmarks use the production release build (`opt-level = 3`, LTO, one
-codegen unit, `panic = "abort"`, debuginfo stripped). The extension is built
-before timing; gem extension compilation is excluded from both sides with
-`BUNDLE_NO_BUILD_EXTENSION=true`.
+codegen unit, `panic = "abort"`, debuginfo stripped; 347 KB `.bundle`). The
+extension is built before timing; gem extension compilation is excluded from
+both sides with `BUNDLE_NO_BUILD_EXTENSION=true`.
 
 Fixtures: `versions` 25.5 MB / 200,536 gems, 332 `info/*` files / 23,071 rows.
 
 Parser microbenchmark, warmed, 5 processes x 5 passes, `available?` + `info`
 for all 332 gems:
 
-| Run median | Native | Ruby |
+| Process median | Native | Ruby |
 | --- | --- | --- |
-| 1 | 69.8 ms | 219.8 ms |
-| 2 | 66.4 ms | 218.2 ms |
-| 3 | 69.2 ms | 245.2 ms |
-| 4 | 68.8 ms | 218.0 ms |
-| 5 | 67.6 ms | 217.0 ms |
+| 1 | 42.7 ms | 218.7 ms |
+| 2 | 43.7 ms | 219.8 ms |
+| 3 | 42.9 ms | 221.0 ms |
+| 4 | 41.9 ms | 220.7 ms |
+| 5 | 44.7 ms | 221.7 ms |
 
-Full `Parser#versions` materialization: 1,168 ms -> 602 ms (single-run, 25.5 MB).
-Warm `bundle lock --update` on a 419-line lockfile (4 interleaved rounds):
-native user 0.97-1.01 s / wall 1.75-1.94 s, Ruby user 1.15-1.20 s / wall
-1.91-2.05 s.
-
-## Parallel gem downloads
-
-`BundlerCompactIndex.download_many([[url, path], ...], concurrency)` runs a Rust
-thread pool over `ureq`/rustls, writes each gem atomically, and releases the
-GVL while downloading. Bundler uses it as a best-effort prefetch before
-`ParallelInstaller` workers start, enabled with `BUNDLE_RUST_DOWNLOADER=true`
-(setting `rust_downloader`). Failed prefetches are ignored and the normal
-download path retries them; installed/default gems, local mode, and source
-URIs with credentials are skipped.
-
-Cold `bundle install` on 88 gems / 22.6 MB (`--jobs 8`, fresh gem path, shared
-compact-index cache, 5 interleaved rounds, build excluded):
-
-| Mode | Wall median (runs) | User median | Sys median |
-| --- | --- | --- | --- |
-| Ruby baseline | 9.83 s (7.84-14.83) | 1.94 s | 2.20 s |
-| Rust parser + prefetch | 11.25 s (8.78-17.40) | 1.55 s | 2.75 s |
-
-Parser-only cold install (3 rounds, no prefetch): user 1.66-1.74 s vs
-1.94-1.95 s baseline; sys unchanged (~2.14 vs 2.20 s). Cold wall time is
-network-bound and noisy; prefetching all gems before install also removes the
-overlap between downloading and installing that `ParallelInstaller` normally
-provides, and it raised sys CPU. The parser extension is the clear cold-install
-win; the batch prefetch downloader is not a reliable wall-time win.
+Full `Parser#versions` materialization: 1,168 ms -> 602 ms (single-run, 25.5 MB;
+unchanged because it is dominated by creating 2M Ruby strings).
 
 `bundle update --jobs 8` on the installed bundle (5 interleaved rounds; no gem
 downloads happened, so this measures resolution + compact-index parsing):
 
 | Mode | Wall median (runs) | User median | Sys median |
 | --- | --- | --- | --- |
-| Ruby baseline | 2.08 s (1.96-2.27) | 1.21 s | 0.19 s |
-| Rust parser | 1.82 s (1.77-2.01) | 0.98 s | 0.18 s |
+| Ruby baseline | 2.14 s (2.07-2.46) | 1.26 s | 0.21 s |
+| Rust parser | 1.92 s (1.87-2.03) | 1.00 s | 0.19 s |
 
-Bundler already downloads gem files in parallel: on the same fixture
-`--jobs 1` takes ~25-27 s while `--jobs 8` takes ~8-13 s. A direct downloader
-comparison (Rust `ureq` vs Ruby `Net::HTTP` worker threads, 3 interleaved
-rounds, fresh dirs) had median 4.48 s (Rust, c=16) vs 3.66 s (Ruby, c=16):
-ureq 2 is HTTP/1.1, and the existing Ruby parallel downloader already
-saturates the link. rubygems.org supports HTTP/2, so a hyper/reqwest HTTP/2
-transport or curl-multi backend is the next thing to try if download wall time
-matters more than the parser CPU win.
+Cold `bundle install --jobs 8` on 88 gems / 22.6 MB (fresh gem path, shared
+compact-index cache, 4 interleaved rounds, build excluded):
+
+| Mode | Wall median (runs) | User median | Sys median |
+| --- | --- | --- | --- |
+| Ruby baseline | 11.44 s (9.02-15.47) | 1.87 s | 2.07 s |
+| Rust parser | 12.75 s (11.13-16.48) | 1.61 s | 2.00 s |
+
+Cold-install wall time is network-bound and noisy in both directions; the
+reliable cold-install win is ~0.26 s less user CPU (~14%).
+
+## Parallel gem downloads (tested, not shipped)
+
+A parallel Rust downloader (`ureq`/rustls) was prototyped and measured, then
+removed. Bundler's `ParallelInstaller` already downloads in parallel and
+overlaps downloads with installs. A batch prefetch before workers start lost
+that overlap and did not reliably improve cold-install wall time; direct Rust
+vs Ruby threaded downloads were both network-bound (median 4.48 s vs 3.66 s at
+concurrency 16). Removing it also cut the extension from 1.7 MB to 347 KB.
+If download time matters, replace the in-place per-worker transport with an
+HTTP/2-capable client rather than adding a separate batch phase.
 
 ## Packaging notes
 

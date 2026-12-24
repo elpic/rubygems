@@ -25,13 +25,15 @@ class TestGemCompactIndexClientNative < Gem::TestCase
     assert_equal slow, fast
   end
 
-  def test_download_many_empty_and_invalid_requests
-    assert_equal [], BundlerCompactIndex.download_many([], 4)
+  def test_versions_index_invalid_inputs_and_compaction
+    assert_nil BundlerCompactIndex::VersionsIndex.parse(42)
+    assert_equal [], BundlerCompactIndex.parse_info(42, "a")
+    assert_equal [], BundlerCompactIndex.parse_info("---\n", "a")
 
-    results = BundlerCompactIndex.download_many([["not a url", ""]], 2)
-    assert_equal 1, results.size
-    refute results.first[2]
-    assert_kind_of String, results.first[3]
+    index = BundlerCompactIndex::VersionsIndex.parse("---\na 1.0.0 aaa111\n")
+    assert_nil index.checksum(42)
+    GC.compact if GC.respond_to?(:compact)
+    assert_equal "aaa111", index.checksum("a")
   end
 
   def test_versions_index_checksums_and_versions

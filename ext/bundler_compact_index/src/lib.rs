@@ -9,14 +9,11 @@
 //! The full versions-by-name listing is only materialized on demand.
 
 use rb_sys::*;
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_long, c_void};
 use std::ptr;
-use std::fs;
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
 
 // ---------------------------------------------------------------------------
 // Ruby string helpers
@@ -27,6 +24,18 @@ unsafe fn ruby_bytes<'a>(value: VALUE) -> &'a [u8] {
     let ptr = rb_sys::RSTRING_PTR(value) as *const u8;
     let len = rb_sys::RSTRING_LEN(value) as usize;
     std::slice::from_raw_parts(ptr, len)
+}
+
+/// Returns bytes only when the value is a String, mirroring rb_check_string_type
+/// without raising; callers fall back gracefully on invalid input.
+#[inline]
+unsafe fn checked_ruby_bytes<'a>(value: VALUE) -> Option<&'a [u8]> {
+    let string = rb_check_string_type(value);
+    if string == Qnil as VALUE {
+        None
+    } else {
+        Some(ruby_bytes(string))
+    }
 }
 
 #[inline]
@@ -41,24 +50,69 @@ unsafe fn ruby_str_frozen(bytes: &[u8]) -> VALUE {
     s
 }
 
-/// Frozen, globally pinned strings, mirroring Ruby's `-str` (fstring) used for
-/// dependency names. Distinct gem names are a small, bounded set.
-static INTERNED: OnceLock<Mutex<HashMap<Vec<u8>, usize>>> = OnceLock::new();
+/// Frozen, globally pinned strings, mirroring Ruby's `-str` (fstring) for
+/// dependency names, requirement constraints, versions and platforms.
+/// The cache is capped so a long-lived process cannot grow the pinned set
+/// without bound across many remote indexes.
+const MAX_INTERNED: usize = 65_536;
+static INTERNED: OnceLock<Mutex<FxHashMap<Vec<u8>, usize>>> = OnceLock::new();
 
 unsafe fn intern_frozen(bytes: &[u8]) -> VALUE {
-    let map = INTERNED.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = INTERNED.get_or_init(|| Mutex::new(FxHashMap::default()));
     if let Ok(guard) = map.lock() {
         if let Some(&value) = guard.get(bytes) {
             return value as VALUE;
         }
     }
     let value = ruby_str_frozen(bytes);
-    // Pin the value so it is never collected or moved; it is reused by future calls.
-    rb_gc_register_mark_object(value);
     if let Ok(mut guard) = map.lock() {
-        guard.insert(bytes.to_vec(), value as usize);
+        if guard.len() < MAX_INTERNED {
+            // Pin the value so it is never collected or moved; it is reused by future calls.
+            rb_gc_register_mark_object(value);
+            guard.insert(bytes.to_vec(), value as usize);
+        }
     }
     value
+}
+
+struct KnownKeys {
+    checksum: VALUE,
+    created_at: VALUE,
+    ruby: VALUE,
+    rubygems: VALUE,
+    platform: VALUE,
+}
+
+static KNOWN_KEYS: OnceLock<KnownKeys> = OnceLock::new();
+
+unsafe fn known_keys() -> &'static KnownKeys {
+    KNOWN_KEYS.get_or_init(|| {
+        let make = |bytes: &[u8]| {
+            let value = ruby_str_frozen(bytes);
+            rb_gc_register_mark_object(value);
+            value
+        };
+        KnownKeys {
+            checksum: make(b"checksum"),
+            created_at: make(b"created_at"),
+            ruby: make(b"ruby"),
+            rubygems: make(b"rubygems"),
+            platform: make(b"platform"),
+        }
+    })
+}
+
+#[inline]
+unsafe fn intern_metadata_key(bytes: &[u8]) -> VALUE {
+    let keys = known_keys();
+    match bytes {
+        b"checksum" => keys.checksum,
+        b"created_at" => keys.created_at,
+        b"ruby" => keys.ruby,
+        b"rubygems" => keys.rubygems,
+        b"platform" => keys.platform,
+        _ => intern_frozen(bytes),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -134,6 +188,84 @@ fn split_char_limit<'a>(s: &'a [u8], sep: u8, limit: Option<usize>) -> Vec<&'a [
     }
 }
 
+/// Mirrors `String#split(" ", 2)` without allocating. Returns `(first, rest)`.
+#[inline]
+fn split_ws2(s: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
+    let n = s.len();
+    let mut i = 0;
+    while i < n && ruby_whitespace(s[i]) {
+        i += 1;
+    }
+    if i >= n {
+        return (None, None);
+    }
+    let start = i;
+    while i < n && !ruby_whitespace(s[i]) {
+        i += 1;
+    }
+    let first = &s[start..i];
+    let sep_start = i;
+    while i < n && ruby_whitespace(s[i]) {
+        i += 1;
+    }
+    let rest = if i < n {
+        Some(&s[i..])
+    } else if i > sep_start {
+        Some(b"".as_slice())
+    } else {
+        None
+    };
+    (Some(first), rest)
+}
+
+/// Mirrors `String#split(sep, 2)` without allocating. Empty input yields no fields.
+#[inline]
+fn split_once(s: &[u8], sep: u8) -> (Option<&[u8]>, Option<&[u8]>) {
+    if s.is_empty() {
+        return (None, None);
+    }
+    match s.iter().position(|&byte| byte == sep) {
+        Some(index) => (Some(&s[..index]), Some(&s[index + 1..])),
+        None => (Some(s), None),
+    }
+}
+
+/// Visits `String#split(sep)` fields without allocating, dropping trailing empties.
+#[inline]
+fn for_each_field<'a, F: FnMut(&'a [u8])>(s: &'a [u8], sep: u8, mut visit: F) {
+    if s.is_empty() {
+        return;
+    }
+    let mut pending_empty = 0usize;
+    let mut start = 0usize;
+    for index in 0..=s.len() {
+        if index == s.len() || s[index] == sep {
+            let field = &s[start..index];
+            if field.is_empty() {
+                pending_empty += 1;
+            } else {
+                for _ in 0..pending_empty {
+                    visit(b"");
+                }
+                pending_empty = 0;
+                visit(field);
+            }
+            start = index + 1;
+        }
+    }
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    // FNV-1a is plenty for short gem names and avoids a dependency.
+    let mut hash = 0xcbf29ce484222325u64;
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 /// Mirrors `Gem::CompactIndexClient::Parser#lines`.
 fn ruby_lines(data: &[u8]) -> Vec<&[u8]> {
     if data.is_empty() {
@@ -154,49 +286,58 @@ fn ruby_lines(data: &[u8]) -> Vec<&[u8]> {
 // Info file parsing (`Gem::Resolver::APISet::GemParser`)
 // ---------------------------------------------------------------------------
 
-unsafe fn parse_dependency(token: &[u8]) -> VALUE {
-    let dependency = split_char_limit(token, b':', Some(2));
+unsafe fn parse_dependency(token: &[u8], intern_values: bool) -> VALUE {
+    let (name, requirement_list) = split_once(token, b':');
     let array = rb_ary_new_capa(2);
 
-    if dependency.len() > 1 {
-        let requirements = split_char_limit(dependency[dependency.len() - 1], b'&', None);
-        let req_array = rb_ary_new_capa(requirements.len() as c_long);
-        for req in &requirements {
-            rb_ary_push(req_array, ruby_str(req));
-        }
-        // Replace the last element with the split requirement array.
-        rb_ary_push(array, intern_frozen(dependency[0]));
+    if let Some(name) = name {
+        let value = if intern_values {
+            intern_frozen(name)
+        } else {
+            intern_metadata_key(name)
+        };
+        rb_ary_push(array, value);
+    }
+
+    if let Some(requirement_list) = requirement_list {
+        let capacity = requirement_list.iter().filter(|&&byte| byte == b'&').count() + 1;
+        let req_array = rb_ary_new_capa(capacity as c_long);
+        for_each_field(requirement_list, b'&', |requirement| {
+            let value = if intern_values {
+                intern_frozen(requirement)
+            } else {
+                ruby_str(requirement)
+            };
+            rb_ary_push(req_array, value);
+        });
         rb_ary_push(array, req_array);
-    } else if let Some(name) = dependency.first() {
-        rb_ary_push(array, intern_frozen(name));
     }
 
     array
 }
 
-unsafe fn parse_dependency_list(value: &[u8]) -> VALUE {
-    let items = split_char_limit(value, b',', None);
-    let array = rb_ary_new_capa(items.len() as c_long);
-    for item in &items {
-        rb_ary_push(array, parse_dependency(item));
-    }
+unsafe fn parse_dependency_list(value: &[u8], intern_values: bool) -> VALUE {
+    let capacity = value.iter().filter(|&&byte| byte == b',').count() + 1;
+    let array = rb_ary_new_capa(capacity as c_long);
+    for_each_field(value, b',', |item| {
+        rb_ary_push(array, parse_dependency(item, intern_values));
+    });
     array
 }
 
 unsafe fn parse_info_row(name: VALUE, line: &[u8]) -> VALUE {
-    let fields = split_whitespace_limit(line, 2);
-    let version_and_platform = fields.first().copied().unwrap_or(b"");
-    let rest = fields.get(1).copied();
+    let (version_and_platform, rest) = split_ws2(line);
+    let version_and_platform = version_and_platform.unwrap_or(b"");
 
     let (version, platform): (VALUE, VALUE) = if version_and_platform.is_empty() {
         (Qnil as VALUE, Qnil as VALUE)
     } else {
-        match version_and_platform.iter().position(|&b| b == b'-') {
+        match version_and_platform.iter().position(|&byte| byte == b'-') {
             Some(index) => (
-                ruby_str(&version_and_platform[..index]),
-                ruby_str(&version_and_platform[index + 1..]),
+                intern_frozen(&version_and_platform[..index]),
+                intern_frozen(&version_and_platform[index + 1..]),
             ),
-            None => (ruby_str(version_and_platform), Qnil as VALUE),
+            None => (intern_frozen(version_and_platform), Qnil as VALUE),
         }
     };
 
@@ -204,13 +345,13 @@ unsafe fn parse_info_row(name: VALUE, line: &[u8]) -> VALUE {
     let requirements: VALUE;
     match rest {
         Some(rest) if !rest.is_empty() => {
-            let pieces = split_char_limit(rest, b'|', Some(2));
-            dependencies = match pieces.first() {
-                Some(deps) => parse_dependency_list(deps),
+            let (deps, reqs) = split_once(rest, b'|');
+            dependencies = match deps {
+                Some(deps) => parse_dependency_list(deps, true),
                 None => rb_ary_new(),
             };
-            requirements = match pieces.get(1) {
-                Some(reqs) => parse_dependency_list(reqs),
+            requirements = match reqs {
+                Some(reqs) => parse_dependency_list(reqs, false),
                 None => rb_ary_new(),
             };
         }
@@ -220,17 +361,14 @@ unsafe fn parse_info_row(name: VALUE, line: &[u8]) -> VALUE {
         }
     }
 
-    let row = rb_ary_new_capa(5);
-    rb_ary_push(row, name);
-    rb_ary_push(row, version);
-    rb_ary_push(row, platform);
-    rb_ary_push(row, dependencies);
-    rb_ary_push(row, requirements);
-    row
+    let values = [name, version, platform, dependencies, requirements];
+    rb_ary_new_from_values(5, values.as_ptr())
 }
 
 unsafe extern "C" fn native_parse_info(_module: VALUE, data: VALUE, name: VALUE) -> VALUE {
-    let bytes = ruby_bytes(data);
+    let Some(bytes) = checked_ruby_bytes(data) else {
+        return rb_ary_new();
+    };
     let lines = ruby_lines(bytes);
     let rows = rb_ary_new_capa(lines.len() as c_long);
     for line in lines {
@@ -243,22 +381,125 @@ unsafe extern "C" fn native_parse_info(_module: VALUE, data: VALUE, name: VALUE)
 // Versions file parsing
 // ---------------------------------------------------------------------------
 
-fn parse_info_checksums(data: &[u8]) -> HashMap<Vec<u8>, Vec<u8>> {
-    let mut checksums = HashMap::new();
-    for line in ruby_lines(data) {
-        // Mirrors `Parser#parse_version_checksum`.
-        let Some(name_end) = line.iter().position(|&b| b == b' ') else {
-            continue;
+#[derive(Clone, Copy)]
+struct ChecksumEntry {
+    name_start: u32,
+    name_end: u32,
+    checksum_start: u32,
+    checksum_end: u32,
+}
+
+/// Flat open-addressed checksum table indexing into the owned versions data.
+/// Avoids allocating one String pair per gem in the versions file.
+struct ChecksumTable {
+    entries: Vec<ChecksumEntry>,
+    slots: Vec<u32>,
+}
+
+impl ChecksumTable {
+    fn parse(data: &[u8]) -> Self {
+        let start_offset = lines_start_offset(data);
+        let mut entries: Vec<ChecksumEntry> = Vec::with_capacity(data.len() / 128);
+        if data.len() <= u32::MAX as usize {
+            for line_range in data[start_offset..].split(|&byte| byte == b'\n') {
+                // Mirrors `Parser#parse_version_checksum`.
+                let Some(name_end) = memchr::memchr(b' ', line_range) else {
+                    continue;
+                };
+                let Some(checksum_offset) = memchr::memchr(b' ', &line_range[name_end + 1..]) else {
+                    continue;
+                };
+                let line_start = line_range.as_ptr() as usize - data.as_ptr() as usize;
+                let line_end = line_start + line_range.len();
+                let checksum_start = name_end + 1 + checksum_offset + 1;
+                entries.push(ChecksumEntry {
+                    name_start: line_start as u32,
+                    name_end: (line_start + name_end) as u32,
+                    checksum_start: (line_start + checksum_start) as u32,
+                    checksum_end: line_end as u32,
+                });
+            }
+        }
+
+        let capacity = if entries.is_empty() {
+            0
+        } else {
+            (entries.len() * 2).next_power_of_two()
         };
-        let Some(checksum_offset) = line[name_end + 1..].iter().position(|&b| b == b' ') else {
-            continue;
-        };
-        let checksum_start = name_end + 1 + checksum_offset + 1;
-        let name = &line[..name_end];
-        let checksum = &line[checksum_start.min(line.len())..];
-        checksums.insert(name.to_vec(), checksum.to_vec());
+        let mut slots = vec![u32::MAX; capacity];
+        if capacity > 0 {
+            let mask = capacity - 1;
+            for (index, entry) in entries.iter().enumerate() {
+                let name = &data[entry.name_start as usize..entry.name_end as usize];
+                let mut slot = (hash_bytes(name) as usize) & mask;
+                loop {
+                    let current = slots[slot];
+                    if current == u32::MAX {
+                        slots[slot] = index as u32;
+                        break;
+                    }
+                    let existing = entries[current as usize];
+                    let existing_name = &data[existing.name_start as usize..existing.name_end as usize];
+                    if existing_name == name {
+                        // Ruby Hash#[]= keeps the last checksum for a gem name.
+                        slots[slot] = index as u32;
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+
+        ChecksumTable { entries, slots }
     }
-    checksums
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn checksum<'a>(&self, data: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = (hash_bytes(name) as usize) & mask;
+        loop {
+            let index = self.slots[slot];
+            if index == u32::MAX {
+                return None;
+            }
+            let entry = self.entries[index as usize];
+            let entry_name = &data[entry.name_start as usize..entry.name_end as usize];
+            if entry_name == name {
+                return Some(&data[entry.checksum_start as usize..entry.checksum_end as usize]);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<ChecksumEntry>()
+            + self.slots.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+/// Byte offset of the first line after the first `---` separator, or 0 when
+/// there is no separator. Mirrors the header handling in `Parser#lines`.
+fn lines_start_offset(data: &[u8]) -> usize {
+    let mut line_start = 0usize;
+    while line_start < data.len() {
+        let mut line_end = line_start;
+        while line_end < data.len() && data[line_end] != b'\n' {
+            line_end += 1;
+        }
+        if line_end - line_start == 3 && &data[line_start..line_end] == b"---" {
+            return (line_end + 1).min(data.len());
+        }
+        line_start = line_end + 1;
+    }
+    0
 }
 
 type VersionEntry = Vec<Vec<u8>>;
@@ -332,8 +573,8 @@ fn parse_versions(data: &[u8]) -> VersionMap {
 // ---------------------------------------------------------------------------
 
 struct VersionsIndex {
-    data: Vec<u8>,
-    checksums: HashMap<Vec<u8>, Vec<u8>>,
+    source: VALUE,
+    checksums: ChecksumTable,
     versions: Option<VersionMap>,
 }
 
@@ -343,14 +584,26 @@ unsafe extern "C" fn versions_free(data: *mut c_void) {
     }
 }
 
+unsafe extern "C" fn versions_mark(data: *mut c_void) {
+    if !data.is_null() {
+        let index = &*(data as *const VersionsIndex);
+        rb_gc_mark_movable(index.source);
+    }
+}
+
+unsafe extern "C" fn versions_compact(data: *mut c_void) {
+    if !data.is_null() {
+        let index = &mut *(data as *mut VersionsIndex);
+        index.source = rb_gc_location(index.source);
+    }
+}
+
 unsafe extern "C" fn versions_size(data: *const c_void) -> u64 {
     if data.is_null() {
         return 0;
     }
     let index = &*(data as *const VersionsIndex);
-    (std::mem::size_of::<VersionsIndex>()
-        + index.data.capacity()
-        + index.checksums.capacity() * (std::mem::size_of::<Vec<u8>>() * 2 + 8)) as u64
+    (std::mem::size_of::<VersionsIndex>() + index.checksums.size()) as u64
 }
 
 struct SyncDataType(rb_data_type_t);
@@ -361,10 +614,10 @@ static VERSIONS_TYPE_NAME: &[u8] = b"BundlerCompactIndex::VersionsIndex\0";
 static VERSIONS_TYPE: SyncDataType = SyncDataType(rb_data_type_t {
     wrap_struct_name: VERSIONS_TYPE_NAME.as_ptr() as *const c_char,
     function: rb_data_type_struct__bindgen_ty_1 {
-        dmark: None,
+        dmark: Some(versions_mark),
         dfree: Some(versions_free),
         dsize: Some(versions_size),
-        dcompact: None,
+        dcompact: Some(versions_compact),
         reserved: [ptr::null_mut()],
     },
     parent: ptr::null(),
@@ -374,29 +627,45 @@ static VERSIONS_TYPE: SyncDataType = SyncDataType(rb_data_type_t {
 
 unsafe extern "C" fn versions_alloc(klass: VALUE) -> VALUE {
     let index = Box::new(VersionsIndex {
-        data: Vec::new(),
-        checksums: HashMap::new(),
+        source: Qnil as VALUE,
+        checksums: ChecksumTable {
+            entries: Vec::new(),
+            slots: Vec::new(),
+        },
         versions: None,
     });
     rb_data_typed_object_wrap(klass, Box::into_raw(index) as *mut c_void, &VERSIONS_TYPE.0)
 }
 
 unsafe extern "C" fn native_versions_parse(klass: VALUE, data: VALUE) -> VALUE {
-    let bytes = ruby_bytes(data).to_vec();
-    let checksums = parse_info_checksums(&bytes);
+    let Some(bytes) = checked_ruby_bytes(data) else {
+        return Qnil as VALUE;
+    };
+    // Parsing checksums is pure Rust, so the source string cannot move yet.
+    let checksums = ChecksumTable::parse(bytes);
     let index = Box::new(VersionsIndex {
-        data: bytes,
+        source: data,
         checksums,
         versions: None,
     });
-
-    rb_data_typed_object_wrap(klass, Box::into_raw(index) as *mut c_void, &VERSIONS_TYPE.0)
+    let raw = Box::into_raw(index);
+    // Keep `source` updated if compaction runs while the typed data is being allocated.
+    let source_ptr = &mut (*raw).source as *mut VALUE;
+    rb_gc_register_address(source_ptr);
+    let object = rb_data_typed_object_wrap(klass, raw as *mut c_void, &VERSIONS_TYPE.0);
+    rb_gc_unregister_address(source_ptr);
+    object
 }
 
 unsafe extern "C" fn versions_checksum(self_value: VALUE, name: VALUE) -> VALUE {
-    let index = &mut *(rb_check_typeddata(self_value, &VERSIONS_TYPE.0) as *mut VersionsIndex);
-    let key = ruby_bytes(name);
-    match index.checksums.get(key) {
+    let index = &*(rb_check_typeddata(self_value, &VERSIONS_TYPE.0) as *const VersionsIndex);
+    let Some(key) = checked_ruby_bytes(name) else {
+        return Qnil as VALUE;
+    };
+    let Some(data) = checked_ruby_bytes(index.source) else {
+        return Qnil as VALUE;
+    };
+    match index.checksums.checksum(data, key) {
         Some(checksum) => ruby_str(checksum),
         None => Qnil as VALUE,
     }
@@ -413,8 +682,9 @@ unsafe extern "C" fn versions_has_checksums(self_value: VALUE) -> VALUE {
 
 unsafe extern "C" fn versions_materialize(self_value: VALUE) -> VALUE {
     let index = &mut *(rb_check_typeddata(self_value, &VERSIONS_TYPE.0) as *mut VersionsIndex);
+    let data = ruby_bytes(index.source);
     if index.versions.is_none() {
-        index.versions = Some(parse_versions(&index.data));
+        index.versions = Some(parse_versions(data));
     }
     let versions = index.versions.as_ref().unwrap();
 
@@ -449,190 +719,6 @@ unsafe extern "C" fn versions_materialize(self_value: VALUE) -> VALUE {
 
 
 // ---------------------------------------------------------------------------
-// Parallel gem downloader
-// ---------------------------------------------------------------------------
-
-struct DownloadRequest {
-    url: String,
-    path: String,
-}
-
-struct DownloadOutcome {
-    ok: bool,
-    error: Option<String>,
-}
-
-struct DownloadJob {
-    requests: Vec<DownloadRequest>,
-    concurrency: usize,
-    results: Vec<DownloadOutcome>,
-}
-
-fn download_one(agent: &ureq::Agent, request: &DownloadRequest, index: usize) -> DownloadOutcome {
-    if request.url.is_empty() || request.path.is_empty() {
-        return DownloadOutcome {
-            ok: false,
-            error: Some("invalid download request".to_string()),
-        };
-    }
-
-    let path = Path::new(&request.path);
-    if path.is_file() {
-        return DownloadOutcome { ok: true, error: None };
-    }
-
-    if let Some(parent) = path.parent() {
-        if let Err(error) = fs::create_dir_all(parent) {
-            return DownloadOutcome {
-                ok: false,
-                error: Some(format!("create cache dir: {error}")),
-            };
-        }
-    }
-
-    let tmp_path = format!("{}.part-{}-{index}", request.path, std::process::id());
-    let result = (|| -> Result<(), String> {
-        let response = agent
-            .get(&request.url)
-            .call()
-            .map_err(|error| error.to_string())?;
-        if response.status() != 200 {
-            return Err(format!("HTTP {}", response.status()));
-        }
-        let mut reader = response.into_reader();
-        let mut file = fs::File::create(&tmp_path).map_err(|error| format!("create temp file: {error}"))?;
-        std::io::copy(&mut reader, &mut file).map_err(|error| format!("write gem: {error}"))?;
-        drop(file);
-        fs::rename(&tmp_path, &request.path).map_err(|error| format!("rename gem: {error}"))?;
-        Ok(())
-    })();
-
-    match result {
-        Ok(()) => DownloadOutcome { ok: true, error: None },
-        Err(error) => {
-            let _ = fs::remove_file(&tmp_path);
-            DownloadOutcome {
-                ok: false,
-                error: Some(error),
-            }
-        }
-    }
-}
-
-fn run_downloads(requests: &[DownloadRequest], concurrency: usize) -> Vec<DownloadOutcome> {
-    let count = requests.len();
-    if count == 0 {
-        return Vec::new();
-    }
-
-    let agent = Arc::new(
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(60))
-            .timeout_write(Duration::from_secs(30))
-            .user_agent("bundler-rust-downloader/0.1")
-            .build(),
-    );
-    let next = Arc::new(AtomicUsize::new(0));
-    let results: Arc<Mutex<Vec<Option<DownloadOutcome>>>> =
-        Arc::new(Mutex::new((0..count).map(|_| None).collect()));
-    let workers = concurrency.max(1).min(count);
-
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let agent = Arc::clone(&agent);
-            let next = Arc::clone(&next);
-            let results = Arc::clone(&results);
-            scope.spawn(move || loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                if index >= count {
-                    break;
-                }
-                let outcome = download_one(&agent, &requests[index], index);
-                if let Ok(mut guard) = results.lock() {
-                    guard[index] = Some(outcome);
-                }
-            });
-        }
-    });
-
-    let mut guard = results.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard
-        .drain(..)
-        .map(|outcome| {
-            outcome.unwrap_or_else(|| DownloadOutcome {
-                ok: false,
-                error: Some("download did not run".to_string()),
-            })
-        })
-        .collect()
-}
-
-unsafe extern "C" fn download_many_without_gvl(data: *mut c_void) -> *mut c_void {
-    let job = &mut *(data as *mut DownloadJob);
-    job.results = run_downloads(&job.requests, job.concurrency);
-    data
-}
-
-unsafe extern "C" fn native_download_many(
-    _module: VALUE,
-    requests_value: VALUE,
-    concurrency_value: VALUE,
-) -> VALUE {
-    let requests_value = rb_check_array_type(requests_value);
-    if requests_value == Qnil as VALUE {
-        return rb_ary_new();
-    }
-    let count = rb_sys::RARRAY_LEN(requests_value) as usize;
-    let concurrency = rb_num2long(concurrency_value).max(1) as usize;
-    let mut requests = Vec::with_capacity(count);
-    for index in 0..count {
-        let pair = rb_ary_entry(requests_value, index as c_long);
-        let url_value = rb_check_string_type(rb_ary_entry(pair, 0));
-        let path_value = rb_check_string_type(rb_ary_entry(pair, 1));
-        let url = if url_value == Qnil as VALUE {
-            Vec::new()
-        } else {
-            ruby_bytes(url_value).to_vec()
-        };
-        let path = if path_value == Qnil as VALUE {
-            Vec::new()
-        } else {
-            ruby_bytes(path_value).to_vec()
-        };
-        requests.push(DownloadRequest {
-            url: String::from_utf8_lossy(&url).into_owned(),
-            path: String::from_utf8_lossy(&path).into_owned(),
-        });
-    }
-
-    let mut job = Box::new(DownloadJob {
-        requests,
-        concurrency,
-        results: Vec::new(),
-    });
-    let data = (&mut *job) as *mut DownloadJob as *mut c_void;
-    rb_thread_call_without_gvl(Some(download_many_without_gvl), data, None, ptr::null_mut());
-
-    let results = rb_ary_new_capa(job.requests.len() as c_long);
-    for (request, outcome) in job.requests.iter().zip(job.results.iter()) {
-        let row = rb_ary_new_capa(4);
-        rb_ary_push(row, ruby_str(request.url.as_bytes()));
-        rb_ary_push(row, ruby_str(request.path.as_bytes()));
-        rb_ary_push(row, if outcome.ok { Qtrue as VALUE } else { Qfalse as VALUE });
-        rb_ary_push(
-            row,
-            match &outcome.error {
-                Some(error) => ruby_str(error.as_bytes()),
-                None => Qnil as VALUE,
-            },
-        );
-        rb_ary_push(results, row);
-    }
-    results
-}
-
-// ---------------------------------------------------------------------------
 // Extension entry point
 // ---------------------------------------------------------------------------
 
@@ -647,16 +733,6 @@ pub extern "C" fn Init_bundler_compact_index() {
                 unsafe extern "C" fn(VALUE, VALUE, VALUE) -> VALUE,
                 unsafe extern "C" fn() -> VALUE,
             >(native_parse_info)),
-            2,
-        );
-
-        rb_define_module_function(
-            module,
-            c"download_many".as_ptr(),
-            Some(std::mem::transmute::<
-                unsafe extern "C" fn(VALUE, VALUE, VALUE) -> VALUE,
-                unsafe extern "C" fn() -> VALUE,
-            >(native_download_many)),
             2,
         );
 
